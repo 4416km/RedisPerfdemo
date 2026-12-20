@@ -7,6 +7,16 @@ namespace RedisPerfdemo
 {
     public class RedisPerfdemoApplication : System.Web.HttpApplication
     {
+        protected void Application_BeginRequest(object sender, EventArgs e)
+        {
+            RedisRequestProfiler.Begin(Context);
+        }
+
+        protected void Application_EndRequest(object sender, EventArgs e)
+        {
+            RedisRequestProfiler.Finish(Context);
+        }
+
         protected void Application_Start()
         {
             string connectionString = Environment.GetEnvironmentVariable("APPLICATIONINSIGHTS_CONNECTION_STRING");

@@ -1,6 +1,6 @@
 # Azure Deployment Plan: Application Insights
 
-> **Status:** Ready for Validation — 実装・ローカル検証済み
+> **Status:** Approved — Redis profiler implementation
 
 ## 1. 概要
 
@@ -71,3 +71,67 @@ Azure へのデプロイや IaC 作成は対象外のため AZD、AZCLI、Bicep�
 ## 9. 次のステップ
 
 アプリの変更とローカル検証は完了。Azure 上の設定やデプロイは利用者が別途判断する。
+
+---
+
+## 10. 追加計画: Redis command timing dependencies
+
+**状態:** ユーザー承認済み。実装・ローカル検証完了。
+
+### 目的と範囲
+
+Azure Cache for Redis 接続を含む既存 ASP.NET Web API 2 / .NET Framework 4.8 アプリで、既存の Microsoft.ApplicationInsights SDK 2.x と StackExchange.Redis の `RegisterProfiler` / `ProfilingSession` を使い、Redis command ごとの安全な実行時間を `DependencyTelemetry` として送る。既存の `RedisApiExecution` custom event は維持する。OpenTelemetry は追加しない。Azure リソースの変更・デプロイは行わない。
+
+### 設計
+
+1. 共有 `ConnectionMultiplexer` の生成時に profiler callback を一度だけ登録し、TLS・`SslHost`・証明書検証・アクセスキー設定を含む既存接続オプションは変更しない。
+2. Application Insights が有効な Redis Web API 要求にだけ `BeginRequest` で新規 `ProfilingSession` を作り、その要求の `HttpContext.Items` に保存する。StackExchange.Redis の callback は実行中の `HttpContext` にある open session だけを返す。非 HTTP 処理、未設定時、対象外ルートでは `null` を返し、プロセス共有の session map を作らない。
+3. `EndRequest` で session を原子的に close してから `FinishProfiling()` を一度呼ぶ。各要求は別 session とし、close 済み session を再利用しない。ASP.NET の async logical context を利用し、ThreadStatic や thread pool thread ID を使わない。現 API の Redis 操作は await 完了後に応答する。EndRequest 後の遅延操作や非 HTTP 作業は計測対象外。
+4. 1 要求あたり session に受け付ける profiler callback は最大 64 command とし、上限後は `null` を返す。これによりリクエスト当たりの session command 数と送信 dependency 数を制限する。Telemetry SDK の接続文字列未設定時は session を作らず profiler callback も無効にする。
+5. 各 completed command を Application Insights SDK 2.x の `DependencyTelemetry` に変換する。計測するのは固定 Type/Target、許可リストで正規化した Redis command verb、command 開始時刻、総時間と安全な queue/send/response/completion timing のみ。未知 command は `OTHER` とする。`Data`、Redis endpoint、DB 番号、flags、詳細 statement、command 引数、キー、値、接続文字列、例外内容は送信しない。Profiling API が個別結果の成功・失敗を提供しない場合は成功フラグを推測しない。
+6. 結果送信は Redis command callback 内ではなく要求終了時に行い、既存 custom event を引き続き記録する。各 dependency を `TrackDependency` で SDK に渡し、要求ごとにネットワーク送信を強制する `Flush()` は呼ばない。telemetry mapping を専用関数へ分け、メモリ内 test channel と fake profiled command でフィールドと機密情報非出力を検証する。request isolation、async flow、non-HTTP/null session、64 件上限、Finish 後の再利用拒否もテストする。
+7. README に計測内容、件数上限、無効化条件、遅延/非 HTTP 操作の対象外、データ除外を記述する。
+8. 各 Redis API 要求に安全な固定名の `RequestTelemetry` を作成し、request-scoped operation ID と request ID をカスタムイベント・Redis dependency に明示的に設定する。共有 `TelemetryClient.Context` は変更しない。要求 URL は設定せず、request、event、dependency が正しい親子関係にあることを複数同時要求のテストで確認する。
+
+### 検証
+
+- .NET Framework 4.8 Release build と既存のテレメトリ・Redis API テスト。
+- 決定的な fake `IProfiledCommand` → `DependencyTelemetry` mapping、2 要求の分離、async context 継承、非 HTTP と未設定の無効化、session close と上限、許可外データがテレメトリへ出ないことを確認。
+- Azure 実 endpoint は不要。既存 TLS 設定は回帰テストするが Azure デプロイや実 Azure 接続はしない。
+
+### 承認チェックリスト
+
+- [x] 上記の SDK 2.x profiler integration 計画をユーザーが承認
+- [x] 承認後にのみコード、テスト、README を変更
+- [x] 実装後に検証結果を追記
+
+### 検証結果
+
+- `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release`: 成功。依存関係 telemetry の安全な command/timing mapping、未設定時の無効化、別々の request session、async flow、非 HTTP/対象外 route、64 command 上限、終了済み session の拒否、機密情報の非出力を確認。
+- `dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish --no-restore`: 成功。
+- `git diff --check`: 成功。
+- Azure 実 endpoint、デプロイ、および Azure 側設定変更は実施していない。
+
+## 11. 追加計画: request/dependency correlation
+
+Redis dependency と custom event が、別 `TelemetryConfiguration` を使う場合でも要求単位で一貫して相関されるようにする。API 要求開始時にランダムな operation ID と request span ID を持つ `RequestTelemetry` を生成し、ルート名と正規化済み HTTP method のみ記録する。URL やクエリ情報は設定せず、共有 `TelemetryClient.Context` は変更しない。要求ごとのスコープから `operation_Id` と request `Id` を各 custom event/dependency の `Context.Operation.Id` / `ParentId` に明示する。要求終了時に request telemetry を一度だけ送信する。
+
+検証では二つの同時要求を非同期に実行し、request ID/operation ID が別々であること、各 custom event と dependency の親が自分の request のみを指すこと、URL や機密値が送信項目にないことを確認する。
+
+**状態:** 実装・ローカル検証完了。
+
+**検証結果:** `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release` 成功。二つの同時要求それぞれについて RequestTelemetry、custom event、Redis dependency の operation ID と parent ID の対応、および request URL・Redis endpoint/command データの非出力を確認。`dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish --no-restore` 成功。`git diff --check` 成功。Azure 実 endpoint・デプロイは未実施。
+
+## 12. 追加計画: Redis 接続設定の標準化
+
+**状態:** 実装・ローカル検証完了。Azure リソースの変更・デプロイは行わない。
+
+- Azure 専用の `RedisConnectionMode` / `RedisHost` / `RedisPassword` 分岐を削除し、全接続先で StackExchange.Redis 標準形式の `RedisConnectionString` を使う。
+- 接続値の優先順位は既存どおり環境変数 `RedisConnectionString`、次に `Web.config` の `appSettings`。どちらも空または未設定なら、localhost へ暗黙接続せず設定エラーで fail-closed とする。
+- ローカル例は `localhost:6379,abortConnect=False`、Azure Cache 例は `host:6380,password=<key>,ssl=True,abortConnect=False,connectRetry=3` とする。TLS 証明書検証は StackExchange.Redis/.NET の既定動作を維持し、TLS 無効化や平文へのフォールバックを設けない。
+- README に旧 Azure 専用設定から `RedisConnectionString` への移行方法と互換性の境界を明記する。`RedisPassword` 等の分割設定からは自動移行しない。
+- 接続文字列の解析、設定優先順位、不足時の fail-closed、TLS 設定を unit test で検証し、既存 Application Insights/profiler 相関テストと .NET Framework 4.8 発行を実行する。変更は commit/push しない。
+
+**検証結果:** `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release` 成功。環境変数優先、appSettings fallback、不足設定時の fail-closed、ローカル接続文字列、Azure Cache TLS/port/access key/retry の標準 parser 動作、既存 telemetry/profiler 相関 tests を確認。`dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish --no-restore` 成功。`git diff --check` 成功。変更は commit/push していない。実 Azure 接続・デプロイは未実施。
+
+**次のステップ:** なし。Azure リソースの変更・デプロイは対象外。

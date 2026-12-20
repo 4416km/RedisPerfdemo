@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.ApplicationInsights;
 using Microsoft.ApplicationInsights.Channel;
+using Microsoft.ApplicationInsights.DataContracts;
 using Microsoft.ApplicationInsights.Extensibility;
+using StackExchange.Redis.Profiling;
 
 namespace RedisPerfdemo.Telemetry
 {
@@ -11,7 +14,7 @@ namespace RedisPerfdemo.Telemetry
     {
         private readonly TelemetryConfiguration configuration;
         private readonly TelemetryClient client;
-        private static ApiTelemetry current;
+        private static volatile ApiTelemetry current;
 
         private ApiTelemetry(TelemetryConfiguration configuration)
         {
@@ -41,9 +44,14 @@ namespace RedisPerfdemo.Telemetry
 
         internal static void Initialize(string connectionString)
         {
+            Initialize(connectionString, null);
+        }
+
+        internal static void Initialize(string connectionString, ITelemetryChannel channel)
+        {
             try
             {
-                current = Create(connectionString);
+                current = Create(connectionString, channel);
             }
             catch (Exception)
             {
@@ -51,14 +59,67 @@ namespace RedisPerfdemo.Telemetry
             }
         }
 
+        internal static bool IsEnabled
+        {
+            get { return current != null; }
+        }
+
         internal static void Record(string operation, string method, int statusCode, double elapsedMilliseconds)
         {
             ApiTelemetry telemetry = current;
             if (telemetry != null)
-                telemetry.Track(operation, method, statusCode, elapsedMilliseconds);
+                telemetry.Track(operation, method, statusCode, elapsedMilliseconds,
+                    RedisRequestProfiler.GetCurrentRequestTelemetry());
+        }
+
+        internal static void RecordDependencies(IEnumerable<IProfiledCommand> commands)
+        {
+            RecordDependencies(commands, RedisRequestProfiler.GetCurrentRequestTelemetry());
+        }
+
+        internal static void RecordDependencies(
+            IEnumerable<IProfiledCommand> commands, RequestTelemetry requestTelemetry)
+        {
+            ApiTelemetry telemetry = current;
+            if (telemetry != null)
+                telemetry.TrackDependencies(commands, requestTelemetry);
+        }
+
+        internal static RequestTelemetry CreateRequestTelemetry(string operation, string method)
+        {
+            string operationId = Guid.NewGuid().ToString("N");
+            string requestSpanId = Guid.NewGuid().ToString("N").Substring(0, 16);
+            var requestTelemetry = new RequestTelemetry
+            {
+                Name = method + " Redis API " + operation,
+                Id = "|" + operationId + "." + requestSpanId + ".",
+                Timestamp = DateTimeOffset.UtcNow,
+                Url = null,
+                Context = { Operation = { Id = operationId } }
+            };
+            requestTelemetry.Properties.Add("method", method);
+            return requestTelemetry;
+        }
+
+        internal static void RecordRequest(RequestTelemetry requestTelemetry, int statusCode, TimeSpan duration)
+        {
+            ApiTelemetry telemetry = current;
+            if (telemetry == null || requestTelemetry == null)
+                return;
+
+            requestTelemetry.ResponseCode = statusCode.ToString(CultureInfo.InvariantCulture);
+            requestTelemetry.Success = statusCode >= 200 && statusCode < 400;
+            requestTelemetry.Duration = duration < TimeSpan.Zero ? TimeSpan.Zero : duration;
+            telemetry.TrackRequest(requestTelemetry);
         }
 
         internal void Track(string operation, string method, int statusCode, double elapsedMilliseconds)
+        {
+            Track(operation, method, statusCode, elapsedMilliseconds, null);
+        }
+
+        private void Track(string operation, string method, int statusCode,
+            double elapsedMilliseconds, RequestTelemetry requestTelemetry)
         {
             try
             {
@@ -69,21 +130,59 @@ namespace RedisPerfdemo.Telemetry
                     statusCode == 503 ? "unavailable" :
                     statusCode >= 500 ? "server_error" : "client_error";
 
-                client.TrackEvent("RedisApiExecution", new Dictionary<string, string>
-                {
-                    { "operation", operation },
-                    { "method", method },
-                    { "result", result }
-                }, new Dictionary<string, double>
-                {
-                    { "statusCode", statusCode },
-                    { "durationMs", elapsedMilliseconds }
-                });
+                var telemetry = new EventTelemetry("RedisApiExecution");
+                telemetry.Properties.Add("operation", operation);
+                telemetry.Properties.Add("method", method);
+                telemetry.Properties.Add("result", result);
+                telemetry.Metrics.Add("statusCode", statusCode);
+                telemetry.Metrics.Add("durationMs", elapsedMilliseconds);
+                SetRequestCorrelation(telemetry, requestTelemetry);
+                client.TrackEvent(telemetry);
             }
             catch (Exception)
             {
                 Trace.TraceError("Application Insights event could not be recorded.");
             }
+        }
+
+        private void TrackDependencies(
+            IEnumerable<IProfiledCommand> commands, RequestTelemetry requestTelemetry)
+        {
+            if (commands == null)
+                return;
+
+            foreach (IProfiledCommand command in commands)
+            {
+                try
+                {
+                    client.TrackDependency(RedisDependencyTelemetryMapper.Map(command, requestTelemetry));
+                }
+                catch (Exception)
+                {
+                    Trace.TraceError("Application Insights dependency could not be recorded.");
+                }
+            }
+        }
+
+        private void TrackRequest(RequestTelemetry requestTelemetry)
+        {
+            try
+            {
+                client.TrackRequest(requestTelemetry);
+            }
+            catch (Exception)
+            {
+                Trace.TraceError("Application Insights request could not be recorded.");
+            }
+        }
+
+        private static void SetRequestCorrelation(ITelemetry telemetry, RequestTelemetry requestTelemetry)
+        {
+            if (requestTelemetry == null)
+                return;
+
+            telemetry.Context.Operation.Id = requestTelemetry.Context.Operation.Id;
+            telemetry.Context.Operation.ParentId = requestTelemetry.Id;
         }
 
         internal static void Shutdown()
@@ -98,6 +197,68 @@ namespace RedisPerfdemo.Telemetry
         {
             client.Flush();
             configuration.Dispose();
+        }
+    }
+
+    internal static class RedisDependencyTelemetryMapper
+    {
+        private static readonly HashSet<string> AllowedCommands = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "DEL", "EXISTS", "EXPIRE", "GET", "HDEL", "HGET", "HSET", "INCRBY",
+            "LPOP", "LPUSH", "LRANGE", "PING", "PTTL", "RPOP", "RPUSH", "SADD",
+            "SET", "SISMEMBER", "SRANDMEMBER", "SREM", "ZADD", "ZRANGE", "ZREM", "ZSCORE"
+        };
+
+        internal static DependencyTelemetry Map(IProfiledCommand command)
+        {
+            return Map(command, null);
+        }
+
+        internal static DependencyTelemetry Map(IProfiledCommand command, RequestTelemetry requestTelemetry)
+        {
+            if (command == null)
+                throw new ArgumentNullException(nameof(command));
+
+            string commandName = NormalizeCommand(command.Command);
+            var dependency = new DependencyTelemetry
+            {
+                Type = "Redis",
+                Target = "redis",
+                Name = commandName,
+                Data = null,
+                Timestamp = command.CommandCreated,
+                Duration = NonNegative(command.ElapsedTime),
+                Success = null
+            };
+            dependency.Metrics["creationToEnqueuedMs"] = Milliseconds(command.CreationToEnqueued);
+            dependency.Metrics["enqueuedToSendingMs"] = Milliseconds(command.EnqueuedToSending);
+            dependency.Metrics["sentToResponseMs"] = Milliseconds(command.SentToResponse);
+            dependency.Metrics["responseToCompletionMs"] = Milliseconds(command.ResponseToCompletion);
+            if (requestTelemetry != null)
+            {
+                dependency.Context.Operation.Id = requestTelemetry.Context.Operation.Id;
+                dependency.Context.Operation.ParentId = requestTelemetry.Id;
+            }
+            return dependency;
+        }
+
+        private static string NormalizeCommand(string command)
+        {
+            if (string.IsNullOrEmpty(command))
+                return "OTHER";
+
+            string normalized = command.ToUpperInvariant();
+            return AllowedCommands.Contains(normalized) ? normalized : "OTHER";
+        }
+
+        private static TimeSpan NonNegative(TimeSpan value)
+        {
+            return value < TimeSpan.Zero ? TimeSpan.Zero : value;
+        }
+
+        private static double Milliseconds(TimeSpan value)
+        {
+            return Math.Max(0, value.TotalMilliseconds);
         }
     }
 }

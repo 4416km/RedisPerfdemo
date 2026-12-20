@@ -23,31 +23,30 @@ dotnet publish .\RedisPerfdemo.csproj -c Debug -o .\publish
 
 ブラウザーで `http://localhost:8080` を開きます。
 
-接続文字列をソース管理対象外の環境変数 `RedisConnectionString` に設定すると、`Web.config` の初期値より優先されます。例:
+すべての Redis 接続先で StackExchange.Redis 標準形式の `RedisConnectionString` を使います。環境変数 `RedisConnectionString` が `Web.config` の `appSettings` より優先されます。リポジトリの `Web.config` にはローカル開発用の `localhost:6379,abortConnect=false` が設定されています。ローカル Redis に認証が不要なら環境変数を設定せず実行できます。例:
 
 ```powershell
 $env:RedisConnectionString = "localhost:6379,password=<your-secret>,abortConnect=false"
 ```
 
-ローカル Redis に認証が不要なら環境変数を設定せず、そのまま実行できます。ローカル用 `RedisConnectionString` は互換性のためそのまま利用されます。
+環境変数と `appSettings` のどちらも空または未設定の場合は設定エラーとなり、暗黙に localhost へ接続するフォールバックはありません（ローカル開発の `Web.config` には明示的な初期値があります）。
 
 ## Azure Cache for Redis への TLS 接続
 
-`RedisConnectionMode` を `AzureCache` にすると、アプリは `RedisHost` と `RedisPassword` を使い、Azure Cache for Redis の TLS ポート **6380** に接続します。このモードでは TLS を常に有効にし、証明書検証用ホスト名を `RedisHost` と一致させます。証明書の検証を無効にするコールバックは設定せず、TLS エラー時に平文へフォールバックもしません。`RedisHost` には Azure Portal に表示される DNS ホスト名だけを設定し、`https://` やポート番号は付けません。`RedisPassword` にはキャッシュのアクセスキーを設定します。
+Azure Cache for Redis も同じ標準形式を使います。TLS ポート **6380** と TLS を接続文字列で明示します。
 
-Windows App Service の **設定 > 環境変数 > アプリ設定** に次を登録し、保存後にアプリを再起動します。
+Windows App Service の **設定 > 環境変数 > アプリ設定** に、キー `RedisConnectionString` と次の形式の値を登録し、保存後にアプリを再起動します。
 
-| 名前 | 値 |
-| --- | --- |
-| `RedisConnectionMode` | `AzureCache` |
-| `RedisHost` | `<cache-name>.redis.cache.windows.net` |
-| `RedisPassword` | Azure Cache for Redis のアクセスキー |
+```text
+<cache-name>.redis.cache.windows.net:6380,password=<your-access-key>,ssl=True,abortConnect=False,connectRetry=3
+```
 
-`RedisPassword` はソースコードや `Web.config` に書かず、App Service のシークレット管理で設定してください。必要なら Key Vault 参照を利用できます。アプリは `RedisHost` と `RedisPassword` をログ、画面、Application Insights のイベントに出力しません。Redis 接続失敗のログも例外型のみを記録し、例外メッセージや接続文字列は出しません。認証は Azure Cache for Redis のアクセスキー方式です。Microsoft Entra 認証を使う場合はキャッシュ側の認証設定、アプリのマネージド ID とデータアクセス許可、トークン更新に対応する Redis クライアント統合が別途必要であり、このサンプルの `AzureCache` モードには含めていません。
+アクセスキーはソースコードや `Web.config` に書かず、App Service のシークレット管理で設定してください。必要なら Key Vault 参照を利用できます。TLS は接続文字列の `ssl=True` で有効化され、StackExchange.Redis/.NET の既定の証明書検証を使用します。アプリは証明書検証を無効にせず、TLS 接続に失敗した際に平文へフォールバックしません。Redis 接続失敗のログも例外型のみを記録し、例外メッセージや接続文字列は出しません。
+
+**設定移行:** 以前のバージョンで `RedisConnectionMode=AzureCache`、`RedisHost`、`RedisPassword` のみを設定していた App Service は、上記の接続文字列を `RedisConnectionString` として追加してください。これらの Azure 専用設定は今後読み取られません。環境変数 `RedisConnectionString` が `Web.config` の値より優先されます。既存の `RedisConnectionString` でローカル接続している構成はそのまま利用できます。値を設定しない場合は fail-closed です。
 
 **Azure 側の前提条件:** キャッシュのパブリックネットワークアクセスを有効にし、キャッシュのファイアウォールで App Service の **すべての outbound IP addresses / possible outbound IP addresses** から TCP 6380 への接続を許可します。スケール、デプロイ スロット、プラン変更で送信 IP が変わる場合があります。固定の送信元 IP 制限が必要なら、Azure 側で NAT Gateway などの固定エグレス構成を別途設計してください。App Service からキャッシュの DNS 名を解決でき、インターネット経由の TCP 6380 が許可されていることも確認します。Redis のファイアウォール機能やパブリックアクセス制御は SKU/構成に依存します。必要なアクセス制御が利用できないキャッシュではインターネット公開を避けてください。TLS は通信を暗号化しますが、Redis キーのアクセス制御の代わりにはなりません。
-
-Azure 以外の Redis にアクセスする場合は、既存どおり `RedisConnectionMode=Local` と `RedisConnectionString` を使います。ローカル Redis は標準で平文のまま動作します。App Service 用にキャッシュ接続情報を設定した本番環境では、別の接続先へ誤って接続しないよう `RedisConnectionMode=AzureCache` を設定してください。
+接続文字列が自動的に接続先を切り替えることはありません。Azure Cache 用 App Service には Azure Cache の値を明示し、ローカル開発用の `Web.config` 値を本番接続先として使わないでください。
 
 ## Windows App Service へのデプロイ
 
@@ -60,7 +59,7 @@ Compress-Archive -Path .\publish\* -DestinationPath .\site.zip -Force
 az webapp deploy --resource-group <resource-group> --name <app-name> --src-path .\site.zip --type zip
 ```
 
-3. App Service の **設定 > 環境変数 > アプリ設定** に上記の `RedisConnectionMode`、`RedisHost`、`RedisPassword` を設定します。Azure Cache 用に `RedisConnectionString` を設定する必要はありません。秘密情報をソース、発行プロファイル、コミット対象のファイルに記載しないでください。
+3. App Service の **設定 > 環境変数 > アプリ設定** に Azure Cache 用の `RedisConnectionString` を設定します。秘密情報をソース、`Web.config`、発行プロファイル、コミット対象ファイルに記載しないでください。
 4. キャッシュ側の公開アクセス、ファイアウォール、ポート許可を確認し、アプリ設定を保存して再起動します。発行先のホームページから **PING**、String、Hash を確認します。
 
 Redis サーバー側でも App Service からのネットワーク接続を許可してください。接続エラーは画面に一般的な概要が表示され、ASP.NET の Trace には接続先や認証情報を含まない例外型だけが記録されます。
@@ -117,21 +116,48 @@ Invoke-RestMethod -Method Put -Uri "$base/hashes" -ContentType 'application/json
 
 Web API の処理が完了するとカスタムイベント `RedisApiExecution` を送信します。許可リストにある固定の API 操作名 (`operation`)、HTTP メソッド (`method`)、結果分類 (`result`: `success`、`invalid_request`、`not_found`、`redis_rejected`、`unavailable`、`server_error`、`client_error`)、HTTP ステータス (`statusCode`)、所要時間ミリ秒 (`durationMs`) を記録します。未登録の API パスは `unmatched`、未対応メソッドは `OTHER` として扱います。成功・失敗は HTTP ステータスの分類であり、たとえば `added: false` という正常応答の内容までは記録しません。計測は Web API パイプラインを通過したリクエストが対象で、IIS や認証機構によってそれ以前に拒否されたリクエストは対象外です。SDK のバッファリングやアプリ停止によりイベントが失われる場合があります。
 
+Application Insights が有効な Redis API 要求では、StackExchange.Redis profiler が完了した Redis command ごとに `Redis` dependency telemetry も送信します。`Name` は `DEL`、`EXISTS`、`EXPIRE`、`GET`、`HDEL`、`HGET`、`HSET`、`INCRBY`、`LPOP`、`LPUSH`、`LRANGE`、`PING`、`PTTL`、`RPOP`、`RPUSH`、`SADD`、`SET`、`SISMEMBER`、`SRANDMEMBER`、`SREM`、`ZADD`、`ZRANGE`、`ZREM`、`ZSCORE` のいずれかで、未知の command は `OTHER`、`Target` は固定値 `redis` です。所要時間に加えて queue、send、response、completion の区間をミリ秒で記録します。要求ごとの上限は64 commandです。要求終了時に profiler 結果を SDK に渡し、要求ごとのネットワーク `Flush()` は行いません。要求外の非 HTTP 操作、未設定時、対象外ルート、要求終了後に遅れて完了した操作は計測しません。profiler は command 成功・失敗を保証しないため、その状態は記録しません。
+
+この dependency telemetry は command 名と時間だけを含み、Redis endpoint、DB 番号、flags、statement/data、キー、値、引数、接続文字列、例外内容は含みません。既存の App Service 自動計測等が別経路で追加収集する場合は別途確認が必要です。Logs では次のクエリで確認できます。
+
+```kusto
+dependencies
+| where type == "Redis"
+| project timestamp, command = name, duration, target, operation_Id, operation_ParentId,
+    queueMs = todouble(customMeasurements.creationToEnqueuedMs),
+    sendQueueMs = todouble(customMeasurements.enqueuedToSendingMs),
+    responseMs = todouble(customMeasurements.sentToResponseMs),
+    completionMs = todouble(customMeasurements.responseToCompletionMs)
+| order by timestamp desc
+```
+
 Application Insights の Logs で、たとえば次のように確認できます。
 
 ```kusto
 customEvents
 | where name == "RedisApiExecution"
-| project timestamp, operation = tostring(customDimensions.operation),
+| project timestamp, operation_Id, operation_ParentId,
+    operation = tostring(customDimensions.operation),
     method = tostring(customDimensions.method), result = tostring(customDimensions.result),
     statusCode = todouble(customMeasurements.statusCode),
     durationMs = todouble(customMeasurements.durationMs)
 | order by timestamp desc
 ```
 
-このアプリの計測はリクエスト URL、クエリ文字列、本文、ヘッダー、Redis のキー・値・フィールド・メンバー、接続文字列、例外内容を送信しません。アプリ側では自動リクエスト・依存関係・例外収集を追加していません。ただし App Service や他のエージェントの自動計測・ログ転送が別途有効な場合、この制限は適用されません。公開前にそれらの設定を確認し、機密情報が収集されないよう無効化または適切に制限してください。
+要求 telemetry の確認:
 
-テレメトリの送信内容は外部サービスへ送らないメモリ内チャネルを使い、`dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release` で検証できます。
+```kusto
+requests
+| where name contains "Redis API "
+| project timestamp, name, id, operation_Id, resultCode, success, duration
+| order by timestamp desc
+```
+
+認識済みの Redis API HTTP 要求ごとに、正規化済み HTTP メソッドと固定ルート名を使った request name、応答コード、所要時間だけを持つ `RequestTelemetry` を作成し、URL は設定しません。custom event と Redis dependency は同じ要求の `operation_Id` を持ち、`operation_ParentId` はその request telemetry の `Id` を指します。要求コンテキストは要求ごとに生成し、共有 `TelemetryClient.Context` を変更しないため、同時要求間で相関 ID が混線しません。
+
+このアプリの計測はリクエスト URL、クエリ文字列、本文、ヘッダー、Redis のキー・値・フィールド・メンバー、接続文字列、例外内容を送信しません。アプリ側では自動リクエスト・依存関係・例外収集に頼らず、許可した情報だけを明示的に記録します。ただし App Service や他のエージェントの自動計測・ログ転送が別途有効な場合、この制限は適用されません。公開前にそれらの設定を確認し、機密情報が収集されないよう無効化または適切に制限してください。
+
+テレメトリの送信内容は外部サービスへ送らないメモリ内チャネルを使い、`dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release` で検証できます。Redis profiler の command timing、要求分離、件数上限、機密情報非出力もこのテストで確認します。
 
 ## アクセスパターンの追加
 

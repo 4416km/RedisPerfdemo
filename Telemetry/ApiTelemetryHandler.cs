@@ -31,7 +31,7 @@ namespace RedisPerfdemo.Telemetry
             if (operation == null)
                 return await base.SendAsync(request, cancellationToken);
 
-            string method = Method(request.Method.Method);
+            string method = NormalizeMethod(request.Method.Method);
             Stopwatch stopwatch = Stopwatch.StartNew();
             int statusCode = 500;
             try
@@ -49,8 +49,18 @@ namespace RedisPerfdemo.Telemetry
 
         private static string Operation(HttpRequestMessage request)
         {
-            string path = request.RequestUri.AbsolutePath;
             string appPath = HttpContext.Current == null ? "/" : HttpContext.Current.Request.ApplicationPath;
+            return Operation(request.RequestUri.AbsolutePath, appPath);
+        }
+
+        internal static string Operation(string requestPath, string appPath)
+        {
+            if (string.IsNullOrEmpty(requestPath))
+                return null;
+
+            string path = requestPath;
+            if (string.IsNullOrEmpty(appPath))
+                appPath = "/";
             if (appPath != "/" && path.StartsWith(appPath + "/", StringComparison.OrdinalIgnoreCase))
                 path = path.Substring(appPath.Length);
             const string prefix = "/api/redis";
@@ -61,7 +71,12 @@ namespace RedisPerfdemo.Telemetry
             return Routes.Contains(route) ? route.ToLowerInvariant() : "unmatched";
         }
 
-        private static string Method(string method)
+        internal static bool IsRedisOperation(string operation)
+        {
+            return operation != null && !string.Equals(operation, "unmatched", StringComparison.Ordinal);
+        }
+
+        internal static string NormalizeMethod(string method)
         {
             switch (method.ToUpperInvariant())
             {

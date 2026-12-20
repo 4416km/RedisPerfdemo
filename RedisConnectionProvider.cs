@@ -1,6 +1,7 @@
 using System;
 using System.Configuration;
 using StackExchange.Redis;
+using RedisPerfdemo.Telemetry;
 
 namespace RedisPerfdemo
 {
@@ -46,61 +47,31 @@ namespace RedisPerfdemo
 
         private static ConnectionMultiplexer CreateConnection()
         {
-            string mode = GetSetting("RedisConnectionMode");
-            if (string.IsNullOrWhiteSpace(mode) || string.Equals(mode, "Local", StringComparison.OrdinalIgnoreCase))
-            {
-                string connectionString = GetSetting("RedisConnectionString");
-                if (string.IsNullOrWhiteSpace(connectionString))
-                {
-                    throw new ConfigurationErrorsException(
-                        "Set RedisConnectionString or select AzureCache mode with RedisHost and RedisPassword.");
-                }
+            string connectionString = GetConnectionString();
+            ConnectionMultiplexer multiplexer = ConnectionMultiplexer.Connect(connectionString);
 
-                return ConnectionMultiplexer.Connect(connectionString);
-            }
+            if (ApiTelemetry.IsEnabled)
+                multiplexer.RegisterProfiler(RedisRequestProfiler.GetCurrentSession);
 
-            if (!string.Equals(mode, "AzureCache", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new ConfigurationErrorsException(
-                    "RedisConnectionMode must be Local or AzureCache.");
-            }
-
-            return ConnectionMultiplexer.Connect(CreateAzureCacheOptions(
-                GetSetting("RedisHost"), GetSetting("RedisPassword")));
+            return multiplexer;
         }
 
-        internal static ConfigurationOptions CreateAzureCacheOptions(string host, string password)
+        internal static string ResolveConnectionString(string environmentValue, string appSettingValue)
         {
-            if (string.IsNullOrWhiteSpace(host) || !string.Equals(host, host.Trim(), StringComparison.Ordinal) ||
-                Uri.CheckHostName(host) != UriHostNameType.Dns || host.Contains(":") ||
-                host.Contains("/") || host.Contains(","))
-            {
-                throw new ConfigurationErrorsException(
-                    "RedisHost must be the Azure Cache DNS host name without a scheme or port.");
-            }
+            string connectionString = string.IsNullOrWhiteSpace(environmentValue)
+                ? appSettingValue
+                : environmentValue;
+            if (string.IsNullOrWhiteSpace(connectionString))
+                throw new ConfigurationErrorsException("RedisConnectionString must be configured.");
 
-            if (string.IsNullOrWhiteSpace(password))
-            {
-                throw new ConfigurationErrorsException(
-                    "RedisPassword is required in AzureCache mode. Store the cache access key as an application setting.");
-            }
-
-            var options = new ConfigurationOptions
-            {
-                Ssl = true,
-                SslHost = host,
-                Password = password,
-                AbortOnConnectFail = false,
-                ConnectRetry = 3
-            };
-            options.EndPoints.Add(host, 6380);
-            return options;
+            return connectionString;
         }
 
-        private static string GetSetting(string name)
+        private static string GetConnectionString()
         {
-            string value = Environment.GetEnvironmentVariable(name);
-            return string.IsNullOrWhiteSpace(value) ? ConfigurationManager.AppSettings[name] : value;
+            return ResolveConnectionString(
+                Environment.GetEnvironmentVariable("RedisConnectionString"),
+                ConfigurationManager.AppSettings["RedisConnectionString"]);
         }
     }
 }
