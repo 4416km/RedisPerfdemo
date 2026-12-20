@@ -6,6 +6,7 @@
     <LangVersion>7.3</LangVersion>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="System.Configuration" />
     <Reference Include="System.Net.Http" />
     <ProjectReference Include="..\..\RedisPerfdemo.csproj" />
   </ItemGroup>

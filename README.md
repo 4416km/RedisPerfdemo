@@ -29,7 +29,25 @@ dotnet publish .\RedisPerfdemo.csproj -c Debug -o .\publish
 $env:RedisConnectionString = "localhost:6379,password=<your-secret>,abortConnect=false"
 ```
 
-ローカル Redis に認証が不要なら環境変数を設定せず、そのまま実行できます。別の Redis や TLS を使う場合は StackExchange.Redis の接続文字列形式 (`ssl=true` など) を指定してください。
+ローカル Redis に認証が不要なら環境変数を設定せず、そのまま実行できます。ローカル用 `RedisConnectionString` は互換性のためそのまま利用されます。
+
+## Azure Cache for Redis への TLS 接続
+
+`RedisConnectionMode` を `AzureCache` にすると、アプリは `RedisHost` と `RedisPassword` を使い、Azure Cache for Redis の TLS ポート **6380** に接続します。このモードでは TLS を常に有効にし、証明書検証用ホスト名を `RedisHost` と一致させます。証明書の検証を無効にするコールバックは設定せず、TLS エラー時に平文へフォールバックもしません。`RedisHost` には Azure Portal に表示される DNS ホスト名だけを設定し、`https://` やポート番号は付けません。`RedisPassword` にはキャッシュのアクセスキーを設定します。
+
+Windows App Service の **設定 > 環境変数 > アプリ設定** に次を登録し、保存後にアプリを再起動します。
+
+| 名前 | 値 |
+| --- | --- |
+| `RedisConnectionMode` | `AzureCache` |
+| `RedisHost` | `<cache-name>.redis.cache.windows.net` |
+| `RedisPassword` | Azure Cache for Redis のアクセスキー |
+
+`RedisPassword` はソースコードや `Web.config` に書かず、App Service のシークレット管理で設定してください。必要なら Key Vault 参照を利用できます。アプリは `RedisHost` と `RedisPassword` をログ、画面、Application Insights のイベントに出力しません。Redis 接続失敗のログも例外型のみを記録し、例外メッセージや接続文字列は出しません。認証は Azure Cache for Redis のアクセスキー方式です。Microsoft Entra 認証を使う場合はキャッシュ側の認証設定、アプリのマネージド ID とデータアクセス許可、トークン更新に対応する Redis クライアント統合が別途必要であり、このサンプルの `AzureCache` モードには含めていません。
+
+**Azure 側の前提条件:** キャッシュのパブリックネットワークアクセスを有効にし、キャッシュのファイアウォールで App Service の **すべての outbound IP addresses / possible outbound IP addresses** から TCP 6380 への接続を許可します。スケール、デプロイ スロット、プラン変更で送信 IP が変わる場合があります。固定の送信元 IP 制限が必要なら、Azure 側で NAT Gateway などの固定エグレス構成を別途設計してください。App Service からキャッシュの DNS 名を解決でき、インターネット経由の TCP 6380 が許可されていることも確認します。Redis のファイアウォール機能やパブリックアクセス制御は SKU/構成に依存します。必要なアクセス制御が利用できないキャッシュではインターネット公開を避けてください。TLS は通信を暗号化しますが、Redis キーのアクセス制御の代わりにはなりません。
+
+Azure 以外の Redis にアクセスする場合は、既存どおり `RedisConnectionMode=Local` と `RedisConnectionString` を使います。ローカル Redis は標準で平文のまま動作します。App Service 用にキャッシュ接続情報を設定した本番環境では、別の接続先へ誤って接続しないよう `RedisConnectionMode=AzureCache` を設定してください。
 
 ## Windows App Service へのデプロイ
 
@@ -42,10 +60,10 @@ Compress-Archive -Path .\publish\* -DestinationPath .\site.zip -Force
 az webapp deploy --resource-group <resource-group> --name <app-name> --src-path .\site.zip --type zip
 ```
 
-3. App Service の **設定 > 環境変数 > アプリ設定** に `RedisConnectionString` を追加します。値には Redis のホスト、ポート、認証情報、必要なら `ssl=true` を含めます。接続文字列をソース、発行プロファイル、コミット対象のファイルに記載しないでください。
-4. 設定を保存してアプリを再起動し、発行先のホームページから **PING**、String、Hash の操作を確認します。
+3. App Service の **設定 > 環境変数 > アプリ設定** に上記の `RedisConnectionMode`、`RedisHost`、`RedisPassword` を設定します。Azure Cache 用に `RedisConnectionString` を設定する必要はありません。秘密情報をソース、発行プロファイル、コミット対象のファイルに記載しないでください。
+4. キャッシュ側の公開アクセス、ファイアウォール、ポート許可を確認し、アプリ設定を保存して再起動します。発行先のホームページから **PING**、String、Hash を確認します。
 
-Redis サーバー側でも App Service からのネットワーク接続を許可してください。接続先に応じてファイアウォール、プライベートネットワーク、TLS の設定が必要です。接続エラーは画面に概要が表示され、ASP.NET の Trace に警告が記録されます。
+Redis サーバー側でも App Service からのネットワーク接続を許可してください。接続エラーは画面に一般的な概要が表示され、ASP.NET の Trace には接続先や認証情報を含まない例外型だけが記録されます。
 
 ## Redis Web API
 

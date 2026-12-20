@@ -243,12 +243,12 @@ namespace RedisPerfdemo.Controllers
             }
             catch (RedisServerException ex)
             {
-                Trace.TraceWarning("Redis server rejected an operation: {0}", ex);
+                Trace.TraceWarning("Redis server rejected an operation. ExceptionType={0}", ex.GetType().FullName);
                 return Content(HttpStatusCode.Conflict, new { error = "Redis rejected the operation. Check the key type and server configuration." });
             }
             catch (Exception ex)
             {
-                Trace.TraceError("Redis operation failed: {0}", ex);
+                Trace.TraceError("Redis operation failed. ExceptionType={0}", ex.GetType().FullName);
                 return Content(HttpStatusCode.ServiceUnavailable, new { error = "Redis operation failed. Check application logs and connectivity." });
             }
         }

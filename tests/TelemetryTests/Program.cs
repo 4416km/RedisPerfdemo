@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Configuration;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.ApplicationInsights.Channel;
@@ -19,8 +20,45 @@ namespace RedisPerfdemo.TelemetryTests
 
         private static void Main()
         {
-            Run().GetAwaiter().GetResult();
-            Console.WriteLine("Application Insights telemetry tests passed.");
+            try
+            {
+                Run().GetAwaiter().GetResult();
+                VerifyAzureCacheOptions();
+                Console.WriteLine("Application Insights and secure Redis configuration tests passed.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Test failure type: " + ex.GetType().FullName);
+                Console.WriteLine("Test failure message: " + ex.Message);
+                Console.WriteLine(ex.StackTrace);
+                Environment.ExitCode = 1;
+            }
+        }
+
+        private static void VerifyAzureCacheOptions()
+        {
+            const string host = "sample.redis.cache.windows.net";
+            const string password = "test-access-key-never-log";
+            var options = RedisConnectionProvider.CreateAzureCacheOptions(host, password);
+            Check(options.Ssl, "Azure Cache mode must enable TLS.");
+            Check(options.SslHost == host, "TLS must validate against the configured cache host.");
+            var endpoint = options.EndPoints.Single() as System.Net.DnsEndPoint;
+            Check(endpoint != null && endpoint.Port == 6380 && endpoint.Host == host,
+                "Azure Cache must use its DNS host and TLS port 6380.");
+            Check(options.Password == password, "Azure Cache access key was not applied.");
+            // TLS protocol selection and certificate validation are left to StackExchange.Redis/.NET defaults.
+
+            ExpectConfigurationError(() => RedisConnectionProvider.CreateAzureCacheOptions(host, null));
+            ExpectConfigurationError(() => RedisConnectionProvider.CreateAzureCacheOptions("redis://sample", password));
+            ExpectConfigurationError(() => RedisConnectionProvider.CreateAzureCacheOptions(host + ":6379", password));
+            ExpectConfigurationError(() => RedisConnectionProvider.CreateAzureCacheOptions("127.0.0.1", password));
+        }
+
+        private static void ExpectConfigurationError(Action action)
+        {
+            try { action(); }
+            catch (ConfigurationErrorsException) { return; }
+            throw new Exception("Invalid Azure Cache configuration must be rejected before connecting.");
         }
 
         private static async Task Run()

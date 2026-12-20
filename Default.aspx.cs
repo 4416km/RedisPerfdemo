@@ -69,8 +69,8 @@ namespace RedisPerfdemo
             }
             catch (Exception ex)
             {
-                Trace.Warn("RedisPerfdemo", "Redis operation failed.", ex);
-                ResultLiteral.Text = "Operation failed: " + ex.Message;
+                Trace.Warn("RedisPerfdemo", "Redis operation failed. ExceptionType=" + ex.GetType().FullName);
+                ResultLiteral.Text = "Redis operation failed. Check the server connection and application configuration.";
             }
         }
 
