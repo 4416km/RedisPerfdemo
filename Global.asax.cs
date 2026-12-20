@@ -2,6 +2,7 @@ using System;
 using System.Configuration;
 using System.Web.Http;
 using RedisPerfdemo.Telemetry;
+using RedisPerfdemo.Simulation;
 
 namespace RedisPerfdemo
 {
@@ -23,11 +24,13 @@ namespace RedisPerfdemo
             if (string.IsNullOrWhiteSpace(connectionString))
                 connectionString = ConfigurationManager.AppSettings["APPLICATIONINSIGHTS_CONNECTION_STRING"];
             ApiTelemetry.Initialize(connectionString);
+            RedisSimulationManager.Initialize();
             GlobalConfiguration.Configure(WebApiConfig.Register);
         }
 
         protected void Application_End(object sender, EventArgs e)
         {
+            RedisSimulationManager.Shutdown();
             ApiTelemetry.Shutdown();
             RedisConnectionProvider.Dispose();
         }

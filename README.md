@@ -110,11 +110,45 @@ Invoke-RestMethod -Method Put -Uri "$base/hashes" -ContentType 'application/json
 
 ローカルでアプリと Redis を起動した状態で `.\tests\api-smoke.ps1` を実行すると、ランダムな専用キーを使い主要操作を検証し、作成したキーを削除します。
 
+## 接続中 Redis サーバーの情報
+
+ホーム画面の **Connected Redis server** で **Refresh server information** を押すと、`GET /api/redis/server-info` から現在の接続状態、TLS有効/無効、接続先ホスト/ポートを確認できます。RedisがINFOを許可している場合は、サーバーバージョン、モード、役割、稼働秒数、接続クライアント数も表示します。INFOの応答全体は返さず、これらの固定フィールドのみを抽出し、バージョン・列挙値・数値を検証します。
+
+パスワード、ユーザー名、接続文字列、ConfigurationOptions、INFO応答全体、例外内容は画面/API応答/ログ/テレメトリに出しません。画面は値をHTMLとして解釈せずテキスト表示します。接続できない場合はHTTP 503と固定のエラー表示、接続後にINFOだけ取得できない場合は接続状態を維持したままサーバー詳細を「unavailable」と表示します。StackExchange.Redis は標準設定でINFOを管理コマンドとして扱うため、詳細表示には接続文字列の `allowAdmin=True` と、Redis ACL/サービス側のINFO許可が必要です。このアプリは管理コマンド許可を自動で有効化しません。`allowAdmin=True` はクライアント側の管理コマンド制限を緩めるため、本番接続へ安易に追加せず、必要性とRedis権限を確認してください。許可されていない場合でも接続状態・TLS・ホスト/ポートは確認できますが、サーバー詳細は表示されません。
+
+## Redis アクセスシミュレーター
+
+ホーム画面の **Redis access simulation** から、`string-read-write` または `hash-read-write` を5秒から60分まで選択して開始・停止できます（5秒、10秒、30秒、1分、2分、5分、10分、30分、60分）。String は専用のランダムキーに `SET` / `GET`、Hash は専用キーとランダム field に `HSET` / `HGET` を行い、約1秒待って繰り返します。Hash では最初の `HSET` 後に `EXPIRE` を一度実行します。画面は1秒ごとに状態と各操作の成功/失敗、応答時間、固定エラー分類を更新します。操作履歴は直近128件に制限し、1実行あたりのサイクル数も最大3,600回です。キー、field、値は表示・API応答・アプリのテレメトリに含まれません。Redis が利用できない場合も失敗状態が表示されます。
+
+| メソッド | パス | 用途 |
+| --- | --- | --- |
+| POST | `/api/redis/simulation/start` | `{ "pattern": "hash-read-write", "durationSeconds": 600 }` または `string-read-write` で開始 (`durationSeconds`: 5～3,600) |
+| GET | `/api/redis/simulation/runs/{id}` | 実行状態と直近の最大128操作を取得 |
+| POST | `/api/redis/simulation/runs/{id}/stop` | 実行中のシミュレーションを停止 |
+
+開始はプロセスごとに同時1件、開始間隔5秒、実行時間最大3,600秒に制限されます。Redis キーは `redisperfdemo:simulation:<random-id>` 名前空間に生成され、選択時間に5分を加えたTTLを設定します（最大65分）。正常終了・停止時は削除の前にTTLを5分へ短縮し、`DEL` を試みます。cleanup が失敗した場合でもキーは有限時間で期限切れになりますが、停止直後やアプリ recycle 時には最大で選択時間＋5分程度残る可能性があります。ブラウザーを閉じても、明示的に停止するか指定時間が終わるまでサーバー側のシミュレーションは継続します。1秒待機と3,600サイクル上限により、シミュレーション操作 telemetry は1実行あたり最大約7,203件（Hashの場合）です。Redis の操作履歴は128件に制限され、状態APIは直近分だけを返します。既存の Web API や Web Forms の任意キー操作とは異なるキーですが、共有または本番データベースではなく専用のテスト用 Redis を使ってください。
+
+このデモの API は認証なしです。開始間隔と同時実行の制限はアプリプロセスごとの簡易ガードにすぎず、認可や強固なレート制限ではありません。公開前に App Service Authentication 等でアクセスを保護し、ネットワーク制限も構成してください。指定時間は上限であり、完走を保証しません。App Service の再起動・リサイクル・デプロイ、プロセス障害、長時間のRedis応答などで実行が中断または遅延し得ます。複数インスタンスでは実行状態と制限が各インスタンスで独立し、後続の状態確認・停止要求が別インスタンスへ届くと404になることがあります。再起動・リサイクル時は実行状態を失い、バックグラウンド処理はキャンセルされます。実行状態を複数インスタンス間で共有する機能はありません。
+
 ## Application Insights (任意)
 
 既存の Application Insights リソースの接続文字列を、Windows App Service の **設定 > 環境変数 > アプリ設定** で `APPLICATIONINSIGHTS_CONNECTION_STRING` に設定し、アプリを再起動します。ローカルでは IIS Express の起動前に同名の環境変数を設定します。接続文字列をリポジトリやログへ記載しないでください。未設定または空の場合、アプリの Application Insights SDK はテレメトリを送信しません。初期化に失敗した場合はエラーがアプリケーションの Trace に記録されます。計測データの取り込み・保持には Azure 側の料金が発生する場合があります。
 
 Web API の処理が完了するとカスタムイベント `RedisApiExecution` を送信します。許可リストにある固定の API 操作名 (`operation`)、HTTP メソッド (`method`)、結果分類 (`result`: `success`、`invalid_request`、`not_found`、`redis_rejected`、`unavailable`、`server_error`、`client_error`)、HTTP ステータス (`statusCode`)、所要時間ミリ秒 (`durationMs`) を記録します。未登録の API パスは `unmatched`、未対応メソッドは `OTHER` として扱います。成功・失敗は HTTP ステータスの分類であり、たとえば `added: false` という正常応答の内容までは記録しません。計測は Web API パイプラインを通過したリクエストが対象で、IIS や認証機構によってそれ以前に拒否されたリクエストは対象外です。SDK のバッファリングやアプリ停止によりイベントが失われる場合があります。
+
+シミュレーションの各 Redis 操作では、`RedisSimulationOperation` カスタムイベントに固定パターン名、`SET`/`GET`/`HSET`/`HGET`/`EXPIRE`/`DEL` 操作名、結果、所要時間、および許可リスト形式のエラー分類を記録します。開始要求の request telemetry に明示的に相関します。シミュレーターは HTTP request の profiler セッション外で動作するため、Redis dependency telemetry ではなくこのカスタムイベントを使用します。テレメトリには Redis キー、field、値、接続先、接続文字列、例外内容を記録しません。
+
+```kusto
+customEvents
+| where name == "RedisSimulationOperation"
+| project timestamp, operation_Id, operation_ParentId,
+    pattern = tostring(customDimensions.pattern),
+    command = tostring(customDimensions.operation),
+    result = tostring(customDimensions.result),
+    errorCategory = tostring(customDimensions.errorCategory),
+    durationMs = todouble(customMeasurements.durationMs)
+| order by timestamp desc
+```
 
 Application Insights が有効な Redis API 要求では、StackExchange.Redis profiler が完了した Redis command ごとに `Redis` dependency telemetry も送信します。`Name` は `DEL`、`EXISTS`、`EXPIRE`、`GET`、`HDEL`、`HGET`、`HSET`、`INCRBY`、`LPOP`、`LPUSH`、`LRANGE`、`PING`、`PTTL`、`RPOP`、`RPUSH`、`SADD`、`SET`、`SISMEMBER`、`SRANDMEMBER`、`SREM`、`ZADD`、`ZRANGE`、`ZREM`、`ZSCORE` のいずれかで、未知の command は `OTHER`、`Target` は固定値 `redis` です。所要時間に加えて queue、send、response、completion の区間をミリ秒で記録します。要求ごとの上限は64 commandです。要求終了時に profiler 結果を SDK に渡し、要求ごとのネットワーク `Flush()` は行いません。要求外の非 HTTP 操作、未設定時、対象外ルート、要求終了後に遅れて完了した操作は計測しません。profiler は command 成功・失敗を保証しないため、その状態は記録しません。
 

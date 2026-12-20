@@ -85,6 +85,16 @@ namespace RedisPerfdemo.Telemetry
                 telemetry.TrackDependencies(commands, requestTelemetry);
         }
 
+        internal static void RecordSimulationOperation(
+            string pattern, string operation, bool succeeded, double elapsedMilliseconds,
+            string errorCategory, RequestTelemetry parentRequest)
+        {
+            ApiTelemetry telemetry = current;
+            if (telemetry != null)
+                telemetry.TrackSimulationOperation(
+                    pattern, operation, succeeded, elapsedMilliseconds, errorCategory, parentRequest);
+        }
+
         internal static RequestTelemetry CreateRequestTelemetry(string operation, string method)
         {
             string operationId = Guid.NewGuid().ToString("N");
@@ -173,6 +183,39 @@ namespace RedisPerfdemo.Telemetry
             catch (Exception)
             {
                 Trace.TraceError("Application Insights request could not be recorded.");
+            }
+        }
+
+        private void TrackSimulationOperation(
+            string pattern, string operation, bool succeeded, double elapsedMilliseconds,
+            string errorCategory, RequestTelemetry parentRequest)
+        {
+            try
+            {
+                string patternName = pattern == "string-read-write" || pattern == "hash-read-write"
+                    ? pattern
+                    : "other";
+                string command = operation == "SET" || operation == "GET" ||
+                    operation == "HSET" || operation == "HGET" ||
+                    operation == "EXPIRE" || operation == "DEL"
+                    ? operation : "OTHER";
+                var telemetry = new EventTelemetry("RedisSimulationOperation");
+                telemetry.Properties.Add("pattern", patternName);
+                telemetry.Properties.Add("operation", command);
+                telemetry.Properties.Add("result", succeeded ? "success" : "error");
+                if (errorCategory == "redis_error" ||
+                    errorCategory == "redis_write_rejected" ||
+                    errorCategory == "value_mismatch" ||
+                    errorCategory == "redis_expiry_rejected" ||
+                    errorCategory == "redis_cleanup_expiry_rejected")
+                    telemetry.Properties.Add("errorCategory", errorCategory);
+                telemetry.Metrics.Add("durationMs", Math.Max(0, elapsedMilliseconds));
+                SetRequestCorrelation(telemetry, parentRequest);
+                client.TrackEvent(telemetry);
+            }
+            catch (Exception)
+            {
+                Trace.TraceError("Application Insights simulation event could not be recorded.");
             }
         }
 

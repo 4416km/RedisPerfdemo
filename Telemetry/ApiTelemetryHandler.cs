@@ -14,7 +14,8 @@ namespace RedisPerfdemo.Telemetry
         {
             "ping", "keys", "keys/exists", "keys/expiry", "keys/ttl",
             "strings", "strings/increment", "hashes", "lists", "lists/push", "lists/pop",
-            "sets", "sets/contains", "sets/sample", "sorted-sets", "sorted-sets/score"
+            "sets", "sets/contains", "sets/sample", "sorted-sets", "sorted-sets/score",
+            "simulation/start", "server-info"
         };
         private readonly Action<string, string, int, double> record;
 
@@ -68,6 +69,17 @@ namespace RedisPerfdemo.Telemetry
                 !path.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase))
                 return null;
             string route = path.Substring(prefix.Length).Trim('/');
+            if (route.StartsWith("simulation/runs/", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] segments = route.Split('/');
+                Guid runId;
+                if (segments.Length == 3 && Guid.TryParse(segments[2], out runId))
+                    return null;
+                if (segments.Length == 4 && Guid.TryParse(segments[2], out runId) &&
+                    string.Equals(segments[3], "stop", StringComparison.OrdinalIgnoreCase))
+                    return "simulation/stop";
+                return "unmatched";
+            }
             return Routes.Contains(route) ? route.ToLowerInvariant() : "unmatched";
         }
 

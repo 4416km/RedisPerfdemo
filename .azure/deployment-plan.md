@@ -135,3 +135,89 @@ Redis dependency と custom event が、別 `TelemetryConfiguration` を使う�
 **検証結果:** `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release` 成功。環境変数優先、appSettings fallback、不足設定時の fail-closed、ローカル接続文字列、Azure Cache TLS/port/access key/retry の標準 parser 動作、既存 telemetry/profiler 相関 tests を確認。`dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish --no-restore` 成功。`git diff --check` 成功。変更は commit/push していない。実 Azure 接続・デプロイは未実施。
 
 **次のステップ:** なし。Azure リソースの変更・デプロイは対象外。
+
+## 13. 追加計画: Redis String access simulator
+
+**状態:** 実装・ローカル検証完了。クラウドリソース変更・デプロイ・commit/push は行わない。
+
+- 既存 Web Forms の画面に、最初のパターンとして String `SET` / `GET` の交互アクセスを追加する。UI から実行時間を選び、開始・停止できる。
+- 既定で1秒ごとに1サイクル (SET、GET) とし、実行時間は5～60秒に制限、アプリプロセスあたり同時実行は1つ。操作の種類、成否、応答時間、進行状態をブラウザーで短い間隔でポーリングし表示する。
+- 入力された Redis キーは受け付けず、実行ごとのランダムな `redisperfdemo:simulation:<id>` キーと実行専用のランダムなテスト値を使用し、終了/停止時に best-effort で削除する。既存の共有 `ConnectionMultiplexer` を使用する。
+- Background task は ASP.NET hosting lifetime に結び付け、明示的停止と AppDomain 停止時の cancellation を扱う。ブラウザーを閉じても、選択時間または上限到達までサーバー側で継続する。プロセス内状態のみなので recycle で失われ、スケールアウト時は各インスタンスで独立し、分散ロックは提供しない。
+- App Insights は共有設定/TelemetryClient を再利用し、simulation operation の種類・成否・時間のみ記録する。キー、値、接続情報、URL は送信しない。既存 API の無認証リスクを明記し、App Service Authentication/ネットワーク制限の必要性と、低頻度・単一実行上限を説明する。
+- パターン実行、停止、重複開始、最大時間、イベント履歴の制限と機密情報非出力を fake store でテストし、.NET Framework 4.8 build と既存 telemetry tests を実施する。可能ならローカル Redis と IIS Express で API/UI を確認する。
+
+### 検証結果
+
+- `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release`: 成功。SET/GET/DEL、停止、重複開始防止、クールダウン、5～60秒の入力境界、エラー分類、128件の履歴上限、request 相関、キー/値/秘密情報のテレメトリ非出力を確認。
+- `dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish-simulator`: 成功。
+- IIS Express smoke check: 発行ページが200で表示され、シミュレーター UI が含まれること、および無効な実行時間の start API が400を返すことを確認。
+- ローカルに Redis サーバーがないため、実 Redis 接続と実データを使う操作確認は未実施。Azure デプロイ、クラウドリソース変更、commit/push も未実施。
+- `git diff --check`: 成功。
+
+## 14. 追加計画: Redis Hash access simulator
+
+**状態:** 実装・ローカル検証完了。クラウドリソース変更・デプロイ・commit/push は行わない。
+
+- 既存のシミュレーション UI のパターン選択肢に `hash-read-write` を追加し、現在の `string-read-write` は挙動を維持する。
+- 共通の実行時間（5～60秒）、開始クールダウン、プロセス内同時1件、開始/停止・状態ポーリングを維持する。Hash パターンは実行ごとのランダム専用 Redis key と実行専用 field/value で HSET/HGET を繰り返し、各キーに5分TTLを設定し、停止・完了時に DEL を試みる。
+- 結果は `HSET`/`HGET`/`DEL` 操作名、成功/失敗、応答時間、固定エラー分類を既存 UI/API で表示する。App Insights には固定パターン名と Redis command、結果、時間、許可された固定エラー分類のみを送信し、キー/field/value/接続情報/例外内容は送信しない。
+- fake store tests で既存 String 動作への回帰、Hash HSET/HGET/DEL、停止・重複開始・入力境界・クールダウン、誤読/書き込み失敗、telemetry 相関とプライバシーを確認する。README に選択・API 入力・挙動を追加する。
+- .NET Framework 4.8 Release tests/publish と IIS Express UI/API smoke check を実施する。実 Redis が使用可能なら接続確認し、不可能なら未検証と明記する。
+
+### 検証結果
+
+- `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release`: 成功。String の既存 SET/GET/DEL 回帰、Hash の HSET/EXPIRE/HGET/DEL、停止、重複開始、クールダウン、5～60秒境界、読み取り不一致、TTL設定失敗、履歴上限、request 相関、キー/field/value/秘密情報の非出力を確認。
+- `dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish-hashsim`: 成功。
+- IIS Express smoke check: ページ200、Hash選択肢表示、未対応パターンの start API が400を返すことを確認。ブラウザー JavaScript の構文検査も成功。
+- ローカル Redis server がないため、実 Redis 接続/Hashデータの読み書きは未検証。Azure変更・デプロイ、commit/push/PR は未実施。
+- `git diff --check`: 成功。
+
+## 15. 追加計画: 実行時間を最大60分に拡張
+
+**状態:** ユーザー承認済み。実装・ローカル検証完了。クラウドリソース変更・デプロイ・commit/push/PR は行わない。
+
+- 既存 String/Hash パターン、約1秒間隔、停止・状態表示、開始クールダウン、同一プロセス内の同時1実行を維持する。UI の時間選択肢を5秒、10秒、30秒、1分、2分、5分、10分、30分、60分とし、API は5～3,600秒を受け付ける。
+- Redis key TTL は指定時間に5分の安全余裕を加え、実行中に期限切れにならないようにする。終了・停止・失敗時は削除前に5分 TTL への短縮を試みてから DEL を行い、cleanup が失敗しても孤立キーを有限期間にする。Hash の初回 TTL と失敗時再試行も同じ期限方針に合わせる。
+- 既存の操作履歴上限128件を維持する。実行時間上限と1秒以上のサイクル待機に基づくサイクル上限を明示して、1回の実行の操作数・per-operation telemetry 数が有限であることを保証しテストする。
+- README に時間選択とAPI境界、TTL/cleanup動作を記載する。App Service recycle、インスタンス分散、長いRedis操作等により指定時間の完走や状態維持を保証できない制約を説明する。
+- テストでは5/3,600秒の受理、4/3,601秒の拒否、String/Hash回帰、TTL余裕とcleanup短縮、履歴/telemetry上限、停止・機密情報保護を検証する。Release tests/publish とIIS smokeを実施し、実Redisがなければ未検証とする。
+
+### 検証結果
+
+- `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release`: 成功。5秒/3,600秒の受理と4秒/3,601秒の拒否、String/Hash動作、65分の最大TTLとcleanup時5分への短縮、128件の履歴上限を確認。最大Hash実行を仮想時間で完走させ、3,600 cycle、7,203 operation telemetry event（HSET 3,600、HGET 3,600、EXPIRE 2、DEL 1）を確認。
+- `dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish-duration --no-restore`: 成功。
+- IIS Express smoke check: ページHTTP 200と60分選択肢、3,600秒開始・停止、3,601秒のHTTP 400を確認。
+- ローカル Redis 接続を使った実操作確認: String 5秒実行で12/12成功（SET/GET各5回、cleanup EXPIRE/DEL）、Hash 5秒実行で13/13成功（HSET/HGET各5回、初回とcleanup EXPIRE、DEL）。両方とも最終状態 completed。Azure Cache 接続・Azureデプロイは未実施。
+- `git diff --check`: 成功。変更はcommit/push/PRしていない。
+
+## 16. 追加計画: 接続中 Redis サーバー情報の表示
+
+**状態:** ユーザー承認済み。実装・ローカル検証完了。Azureリソース変更・デプロイ・commit/push/PRは行わない。
+
+### 目的と範囲
+
+既存ASP.NET Web Forms / Web API 2、.NET Framework 4.8アプリの画面から、接続中Redisサーバーの接続状態と安全に許可した情報を確認できるようにする。既存String/HashシミュレーターおよびRedis APIの動作は維持する。
+
+### 計画
+
+- 専用の読み取りAPIと画面表示を追加し、接続先ホスト/ポート、接続状態、TLS有効/無効、およびサーバーから取得可能な最低限の情報を明示的なフィールド許可リストで返す。
+- `ConfigurationOptions`、接続文字列、`IServer`全体、Redis INFO応答、例外内容を直列化・表示・ログ/テレメトリ送信しない。パスワード等の秘密値は出力しない。エラーは秘密を含まない固定分類とし、画面ではテキストとして描画する。
+- 未接続、INFO取得失敗、対象サーバー情報の未対応を区別して表示し、INFO権限がない場合の制約をREADMEへ記載する。
+- 接続状態、フィールド許可リスト、秘密情報非出力、エラー経路、および既存シミュレーター回帰をテストする。可能ならIIS ExpressとローカルRedisで確認する。
+
+### 承認
+
+- [x] 上記の設計と範囲をユーザーが承認
+
+### 実装と検証結果
+
+- `GET /api/redis/server-info` とホーム画面の更新ボタンを追加。ホスト/ポート、接続状態、TLS、Redisバージョン、モード、役割、uptime、接続クライアント数のみ許可し、INFO値はenum/numeric/versionで検証。接続情報・INFOを画面へ出す際は`textContent`を使用。
+- StackExchange.Redisの`allowAdmin`が無効ならINFOコマンドを実行せず、接続/TLS/host/portを保ったまま詳細を`unavailable`として返す。INFOの拒否・非対応も同じ安全な状態にし、接続不能時は固定内容のHTTP 503を返す。接続文字列・パスワード・例外内容は画面/API応答/ログ/テレメトリに含めない。
+- READMEにAPIと表示項目、INFO権限、および本番で`allowAdmin=True`を安易に有効化しない注意を記載。
+- `dotnet run --project .\tests\TelemetryTests\TelemetryTests.csproj -c Release`: 成功。INFO許可リスト、未知/不正値の除外、秘密値・接続情報除外、未接続/INFO不可の状態、固定503応答、既存シミュレーター回帰を確認。
+- `dotnet publish .\RedisPerfdemo.csproj -c Release -o .\publish-server-info --no-restore`: 成功。
+- IIS Express + ローカルRedis (`allowAdmin`既定無効): ページ/API HTTP 200、接続済み、TLS無効、localhost:6379、INFO詳細unavailableを確認。例外メッセージやスタックトレースは応答に含まれない。
+- IIS Express + ローカルRedis（テストプロセス内のみ`allowAdmin=True`）: INFO詳細available、Redis 6.0.16、standalone/master、uptime、client数を取得し、禁止フィールドが応答にないことを確認。
+- IIS Express + ローカル未使用ポート: APIがHTTP 503と固定の安全なJSONを返し、例外内容・スタックトレース・接続設定を返さないことを確認。
+- Azure Cache固有のINFO/ACL挙動とAzureデプロイは未検証。変更はcommit/push/PRしていない。

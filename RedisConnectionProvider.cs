@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Configuration;
+using System.Net;
+using System.Threading.Tasks;
 using StackExchange.Redis;
 using RedisPerfdemo.Telemetry;
 
@@ -9,6 +12,8 @@ namespace RedisPerfdemo
     {
         private static readonly object SyncRoot = new object();
         private static ConnectionMultiplexer connection;
+        private static bool sslEnabled;
+        private static bool adminCommandsAllowed;
 
         public static IDatabase GetDatabase()
         {
@@ -20,6 +25,63 @@ namespace RedisPerfdemo
             return GetDatabase().Ping();
         }
 
+        internal static async Task<RedisServerInfoSnapshot> GetServerInfoAsync()
+        {
+            ConnectionMultiplexer multiplexer = GetConnection();
+            bool tlsEnabled;
+            bool canReadServerInfo;
+            lock (SyncRoot)
+            {
+                tlsEnabled = sslEnabled;
+                canReadServerInfo = adminCommandsAllowed;
+            }
+
+            bool connected = multiplexer.IsConnected;
+            EndPoint[] endpoints = multiplexer.GetEndPoints();
+            var servers = new List<RedisServerNodeInfo>();
+            foreach (EndPoint endpoint in endpoints)
+            {
+                IServer server = multiplexer.GetServer(endpoint);
+                bool serverConnected = connected && server.IsConnected;
+                if (!serverConnected)
+                {
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, false, null));
+                    continue;
+                }
+
+                if (!canReadServerInfo)
+                {
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, true, null));
+                    continue;
+                }
+
+                try
+                {
+                    var info = await server.InfoAsync().ConfigureAwait(false);
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, true, info));
+                }
+                catch (RedisCommandException)
+                {
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, true, null));
+                }
+                catch (RedisException)
+                {
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, true, null));
+                }
+                catch (TimeoutException)
+                {
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, true, null));
+                }
+                catch (InvalidOperationException)
+                {
+                    servers.Add(RedisServerInfoMapper.CreateNode(endpoint, true, null));
+                }
+            }
+
+            return new RedisServerInfoSnapshot(
+                connected ? "connected" : "disconnected", tlsEnabled, servers);
+        }
+
         public static void Dispose()
         {
             lock (SyncRoot)
@@ -29,6 +91,8 @@ namespace RedisPerfdemo
                     connection.Dispose();
                     connection = null;
                 }
+                sslEnabled = false;
+                adminCommandsAllowed = false;
             }
         }
 
@@ -48,7 +112,10 @@ namespace RedisPerfdemo
         private static ConnectionMultiplexer CreateConnection()
         {
             string connectionString = GetConnectionString();
-            ConnectionMultiplexer multiplexer = ConnectionMultiplexer.Connect(connectionString);
+            ConfigurationOptions options = ConfigurationOptions.Parse(connectionString);
+            ConnectionMultiplexer multiplexer = ConnectionMultiplexer.Connect(options);
+            sslEnabled = options.Ssl;
+            adminCommandsAllowed = options.AllowAdmin;
 
             if (ApiTelemetry.IsEnabled)
                 multiplexer.RegisterProfiler(RedisRequestProfiler.GetCurrentSession);
