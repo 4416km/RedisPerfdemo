@@ -1,0 +1,8 @@
+bin/
+obj/
+packages/
+publish/
+publish-check/
+.vs/
+*.user
+*.suo
